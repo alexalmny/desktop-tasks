@@ -1,0 +1,14 @@
+{
+  "os": "Linux (host kernel version omitted for privacy); glibc 2.35",
+  "architecture": "aarch64",
+  "scenario": "100 synthetic cached tasks; no Google connection; after 3 s warmup",
+  "qt_platform": "xcb",
+  "sample_seconds": 15.015028757043183,
+  "idle_cpu_seconds": 0.0,
+  "idle_cpu_percent_one_core": 0.0,
+  "rss_bytes": 31858688,
+  "peak_rss_bytes": 31858688,
+  "pss_bytes": 24784896,
+  "private_bytes": 23068672,
+  "executable_bytes": 305848
+}
