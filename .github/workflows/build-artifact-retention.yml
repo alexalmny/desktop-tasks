@@ -1,0 +1,235 @@
+# Keep only recent successful ordinary builds while protecting release and research evidence.
+name: Build artifact retention
+on:
+  workflow_run:
+    workflows: ["Build, test and release"]
+    types: [completed]
+  schedule:
+    # Twice monthly fallback; successful builds also trigger cleanup.
+    - cron: '17 3 1,15 * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Preview the policy without deleting anything
+        type: boolean
+        required: true
+        default: true
+permissions:
+  contents: read
+  actions: write
+concurrency:
+  group: build-artifact-retention
+  cancel-in-progress: false
+jobs:
+  retain:
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Apply artifact-only policy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        shell: bash
+        run: |
+          node <<'NODE'
+          const EXPECTED_REPO="alexalmny/desktop-tasks";
+          const CONFIG={"families":[["windows-x64","^Desktop-Tasks-Windows-x64$",[413528968]],["linux-x64","^Desktop-Tasks-Linux-x64$",[413528968]]],"pinned":[],"defaultOnly":false};
+          // Artifact-only, allowlisted policy. No PR checkout, no external Actions.
+          const KEEP = 3;
+          const GRACE_MS = 60 * 60 * 1000;
+          const ownEvents = new Set(['push','pull_request','workflow_dispatch']);
+          const protectedBranch = /(?:^|\/)(?:release|releases|tag|tags|research|experiment(?:al)?|benchmark|bench|pilot|test|tests|freeze|backup|baseline|archive|qp|nvenc|airframe)(?:\/|[-_]|$)|(?:delta[-_]?qp|airframe|nvenc|benchmark|experiment|research)/i;
+          const versionBranch = /^(?:refs\/tags\/)?v?\d+(?:\.\d+)+(?:[-+._].*)?$/i;
+          const safeInt = x => Number.isSafeInteger(x) && x > 0;
+          const sha = x => typeof x === 'string' && /^[a-f0-9]{40}$/i.test(x);
+          function familyOf(a,cfg) {
+            const match=cfg.families.filter(([_,pattern])=>new RegExp(pattern).test(a.name));
+            return match.length===1 ? match[0] : null;
+          }
+          function makePlan(artifacts,runs,tags,config,repositoryId,defaultBranch,now=Date.now()) {
+            const pin = new Set(config.pinned || []);
+            const available = new Map();
+            const skipped = {unrecognized:0,protected:0,unverified:0,grace:0};
+            for (const a of artifacts) {
+              if (a.expired === true) continue;
+              if (a.expired !== false || !safeInt(a.id) || typeof a.name !== 'string' || !Number.isFinite(Date.parse(a.created_at))) throw Error('Malformed artifact metadata');
+              const f=familyOf(a,config);
+              if(!f){skipped.unrecognized++;continue;}
+              const r=runs.get(a.workflow_run?.id);
+              if(!r || r.id!==a.workflow_run?.id || r.status!=='completed' || r.conclusion!=='success' || !ownEvents.has(r.event) ||
+                  !f[2].includes(r.workflow_id) || r.repository?.id!==repositoryId || r.head_repository?.id!==repositoryId ||
+                  typeof r.head_branch!=='string' || !sha(r.head_sha) ||
+                  a.workflow_run?.head_sha!==r.head_sha || a.workflow_run?.head_branch!==r.head_branch ||
+                  a.workflow_run?.repository_id!==repositoryId || a.workflow_run?.head_repository_id!==repositoryId) {
+                skipped.unverified++;continue;
+              }
+              const b=r.head_branch;
+              if(pin.has(a.id) || tags.names.has(b) || tags.commits.has(r.head_sha.toLowerCase()) ||
+                 versionBranch.test(b) || b.startsWith('refs/tags/') || protectedBranch.test(b) ||
+                 (config.defaultOnly && b!==defaultBranch)) {
+                skipped.protected++;continue;
+              }
+              const rec={...a,run:r,kind:f[0]};
+              if (!available.has(f[0])) available.set(f[0],[]);
+              available.get(f[0]).push(rec);
+            }
+            const picked=[],remove=[];
+            for(const [kind,group] of available){
+              group.sort((a,b)=>Date.parse(b.created_at)-Date.parse(a.created_at)||b.id-a.id);
+              // Keep 3 DISTINCT successful source revisions, not 3 reruns of one revision.
+              // Always retain newest successful default-branch artifact as safety net.
+              const distinct=new Set(),retainIds=new Set();
+              for(const a of group){
+                if(distinct.size>=KEEP) break;
+                if(distinct.has(a.run.head_sha)) continue;
+                distinct.add(a.run.head_sha);retainIds.add(a.id);
+              }
+              const latestMain=group.find(a=>a.run.head_branch===defaultBranch);
+              if(latestMain)retainIds.add(latestMain.id);
+              for(const a of group){
+                if(retainIds.has(a.id)){picked.push(a);continue;}
+                // Let releases and in-flight work settle. Avoid deleting anything if no
+                // complete set of 3 distinct successful ordinary revisions exists.
+                if(distinct.size<KEEP || now-Date.parse(a.created_at)<GRACE_MS) {skipped.grace++;continue;}
+                remove.push(a);
+              }
+            }
+            return {picked,remove,skipped};
+          }
+          function selfTest(){
+            const cfg={families:[['bin','^binary-[a-f0-9]{40}$',[77]],['linux','^linux$',[77]]],pinned:[105]};
+            const now=Date.parse('2026-07-01T00:00:00Z');
+            const mk=(id,head,branch='branch',status='success',wid=77,override={})=>{
+              const created_at=new Date(now-(1000-id)*GRACE_MS).toISOString();
+              const s=head.repeat(40);
+              const r={id:id+1000,head_sha:s,head_branch:branch,workflow_id:wid,repository:{id:5},head_repository:{id:5},event:'push',status:'completed',conclusion:status,...override};
+              const a={id,name:'binary-'+s,expired:false,created_at,workflow_run:{id:r.id,head_sha:r.head_sha,head_branch:r.head_branch,repository_id:5,head_repository_id:5}};
+              return [a,r];
+            };
+            const mkAll=()=>[mk(110,'a'),mk(109,'a'),mk(108,'b'),mk(107,'c'),mk(106,'d'),mk(105,'e'),mk(104,'f','v1.0'),mk(103,'1','experiment/quality'),mk(102,'2','main'),mk(101,'3','other','failure'),mk(100,'4','other','success',22),mk(99,'5','release/test'),mk(98,'6','other','success',77,{head_repository:{id:9}}),mk(97,'7'),mk(96,'8','main')];
+            let all=mkAll(),runs=new Map(all.map(([a,r])=>[r.id,r]));
+            let tags={names:new Set(['v1.0']),commits:new Set(['7'.repeat(40)])};
+            // Separate category with only one revision (must keep).
+            let [la,lr]=mk(88,'9');la.name='linux';all.push([la,lr]);runs.set(lr.id,lr);
+            let [ua,ur]=mk(87,'8');ua.name='evidence';all.push([ua,ur]);runs.set(ur.id,ur);
+            let plan=makePlan(all.map(([a])=>a),runs,tags,cfg,5,'main',now);
+            const check=(v,m)=>{if(!v)throw Error('Self-test: '+m)};
+            const dropped=plan.remove.map(x=>x.id).sort((a,b)=>a-b);
+            check(JSON.stringify(dropped)===JSON.stringify([96,106,109]),'only older ordinary builds incl duplicate: '+dropped);
+            check(plan.picked.some(x=>x.id===102),'latest main retained even if older');
+            check(plan.picked.some(x=>x.id===88),'other category independent');
+            let less=makePlan(all.slice(0,3).map(([a])=>a),runs,tags,cfg,5,'main',now);
+            check(less.remove.length===0,'no deletion with under 3 distinct revisions');
+            let protectedPlan=makePlan(all.map(([a])=>a),runs,tags,{...cfg,defaultOnly:true},5,'main',now);
+            check(protectedPlan.remove.length===0,'default-only keeps branch experiments');
+            let recent=mk(111,'0');recent[0].created_at=new Date(now-1).toISOString();
+            let rmap=new Map(runs);rmap.set(recent[1].id,recent[1]);
+            let newplan=makePlan([...all.map(([a])=>a),recent[0]],rmap,tags,cfg,5,'main',now);
+            check(newplan.picked.some(x=>x.id===111),'newest revision kept');
+            return 'Self-test passed (3 distinct revisions, tags, release refs, pinned builds, failed/fork/unknown runs, research, multiple families, default branch)';
+          }
+          
+          
+          async function main(){
+            console.log(selfTest());
+            const token=process.env.GH_TOKEN;
+            const repo=process.env.GITHUB_REPOSITORY;
+            if (!token || repo!==EXPECTED_REPO) throw Error('Wrong repository or missing token');
+            const config=CONFIG;
+            const dryRun=process.env.DRY_RUN==='true';
+            if(!['true','false'].includes(process.env.DRY_RUN))throw Error('Missing dry-run flag');
+            const apiBase='https://api.github.com/repos/'+repo;
+            let callCount=0;
+            async function api(path,method='GET'){
+              if(++callCount>800)throw Error('Request limit reached; refusing further API operations');
+              if(!/^\/[a-zA-Z0-9_?=&./%-]+$/.test(path) && path!=='')throw Error('Unexpected API path');
+              const res=await fetch(apiBase+path,{method,headers:{
+                Authorization:'Bearer '+token, Accept:'application/vnd.github+json',
+                'X-GitHub-Api-Version':'2022-11-28','User-Agent':'artifact-retention-policy'
+              },signal:AbortSignal.timeout(20000),redirect:'error'});
+              if (method==='DELETE') {
+                if(res.status!==204)throw Error('Artifact deletion failed: HTTP '+res.status);
+                return null;
+              }
+              if(!res.ok)throw Error('API request failed: HTTP '+res.status+' ('+path+')');
+              return await res.json();
+            }
+            async function pages(path,key){
+              const out=[];let total=null;
+              for(let n=1;n<=10;n++){
+                const data=await api(path+'?per_page=100&page='+n);
+                const rows=key?data[key]:data;
+                if(!Array.isArray(rows))throw Error('Incomplete collection: '+path);
+                if(key){
+                  if(!Number.isSafeInteger(data.total_count)||data.total_count<0)throw Error('Missing artifact count');
+                  if(total===null)total=data.total_count;
+                  if(total!==data.total_count)throw Error('Artifact collection changed during pagination; retry later');
+                }
+                out.push(...rows);
+                if(rows.length<100){
+                  if(total!==null && out.length!==total)throw Error('Artifact pagination incomplete');
+                  const ids=out.map(x=>path==='/tags'?x.name:x.id);
+                  if(new Set(ids).size!==out.length)throw Error('Duplicated collection entries; retry later');
+                  return out;
+                }
+              }
+              throw Error('Too many pages; refusing incomplete snapshot');
+            }
+            async function getTags(){
+              const tags=await pages('/tags');
+              const releases=await pages('/releases');
+              const names=new Set(),commits=new Set();
+              for(const t of tags){
+                if(typeof t.name!=='string'||!sha(t.commit?.sha))throw Error('Invalid tag metadata');
+                names.add(t.name);commits.add(t.commit.sha.toLowerCase());
+              }
+              for(const r of releases){
+                if(typeof r.tag_name!=='string')throw Error('Invalid release metadata');
+                names.add(r.tag_name);
+              }
+              return {names,commits};
+            }
+            const metadata=await api('');
+            if(!safeInt(metadata.id)||metadata.full_name.toLowerCase()!==repo.toLowerCase()||typeof metadata.default_branch!=='string')throw Error('Repository metadata mismatch');
+            const all=await pages('/actions/artifacts','artifacts');
+            const tags=await getTags();
+            const ids=[...new Set(all.filter(a=>a.expired===false&&familyOf(a,config)).map(a=>a.workflow_run?.id))];
+            if(ids.some(x=>!safeInt(x)) || ids.length>400)throw Error('Missing run IDs or too many builds; refusing deletion');
+            const runs=new Map();
+            for(let i=0;i<ids.length;i+=6){
+              const batch=await Promise.all(ids.slice(i,i+6).map(id=>api('/actions/runs/'+id)));
+              for(const r of batch){
+                if(!safeInt(r.id)||!ids.includes(r.id)||runs.has(r.id))throw Error('Run metadata mismatch');
+                runs.set(r.id,r);
+              }
+            }
+            const now=Date.now();
+            const plan=makePlan(all,runs,tags,config,metadata.id,metadata.default_branch,now);
+            console.log('Kept ordinary build IDs:',plan.picked.map(x=>x.id).join(',')||'none');
+            console.log('Protected/unknown/run-not-verified/grace counts:',JSON.stringify(plan.skipped));
+            console.log('Deletion candidates:',plan.remove.map(x=>({id:x.id,kind:x.kind,bytes:x.size_in_bytes})));
+            if(dryRun || plan.remove.length===0){
+              console.log(dryRun?'Dry run: no artifact deleted.':'Nothing to delete.');
+              return;
+            }
+            // Re-read the complete collection and tag state. If anything changed, do not
+            // delete from an old plan. A later successful build or schedule can retry.
+            const second=await pages('/actions/artifacts','artifacts');
+            const tags2=await getTags();
+            const canonical=a=>JSON.stringify(a.map(x=>[x.id,x.name,x.expired,x.created_at,x.workflow_run?.id,x.workflow_run?.head_sha,x.workflow_run?.head_branch]).sort((a,b)=>a[0]-b[0]));
+            const canonTags=t=>JSON.stringify([[...t.names].sort(),[...t.commits].sort()]);
+            if(canonical(all)!==canonical(second)||canonTags(tags)!==canonTags(tags2))throw Error('Artifacts or release refs changed; safe retry later');
+            const plan2=makePlan(second,runs,tags2,config,metadata.id,metadata.default_branch,now);
+            if(JSON.stringify(plan.remove.map(x=>x.id))!==JSON.stringify(plan2.remove.map(x=>x.id)))throw Error('Plan changed; refusing deletion');
+            if(plan2.remove.length>200)throw Error('Unusually large deletion plan; review manually');
+            // No workflow runs, branches, tags, releases or other data are modified.
+            for(const a of plan2.remove){
+              await api('/actions/artifacts/'+a.id,'DELETE');
+              console.log('Deleted build artifact',a.id,a.kind);
+            }
+            console.log('Deleted',plan2.remove.length,'build artifacts.');
+          }
+          main().catch(e=>{console.error(e.message);process.exitCode=1;});
+          
+          NODE
